@@ -1,0 +1,41 @@
+name: Deploy backend to Oracle VM
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.ORACLE_VM_SSH_KEY }}" > ~/.ssh/oracle_vm.key
+          chmod 600 ~/.ssh/oracle_vm.key
+          ssh-keyscan -H "${{ secrets.ORACLE_VM_HOST }}" >> ~/.ssh/known_hosts
+
+      # Only backend/src, package.json and tsconfig.json are synced — node_modules and
+      # package-lock.json on the VM are left alone so `npm install` (next step) reconciles them
+      # instead of a wholesale overwrite/delete.
+      - name: Sync backend source
+        run: |
+          rsync -az --delete -e "ssh -i ~/.ssh/oracle_vm.key" \
+            backend/src/ ubuntu@${{ secrets.ORACLE_VM_HOST }}:/home/ubuntu/app/src/
+          scp -i ~/.ssh/oracle_vm.key backend/package.json backend/tsconfig.json \
+            ubuntu@${{ secrets.ORACLE_VM_HOST }}:/home/ubuntu/app/
+
+      - name: Install dependencies, run migrations, restart services
+        run: |
+          ssh -i ~/.ssh/oracle_vm.key ubuntu@${{ secrets.ORACLE_VM_HOST }} '
+            set -e
+            cd /home/ubuntu/app
+            npm install
+            set -a; source /home/ubuntu/.env; set +a
+            npx tsx src/db/migrate.ts
+            sudo systemctl restart ticket-api ticket-worker
+            sleep 2
+            sudo systemctl is-active ticket-api ticket-worker
+          '

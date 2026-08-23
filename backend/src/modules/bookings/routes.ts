@@ -1,0 +1,8 @@
+import { Router } from 'express'; import { requireAuth } from '../../middleware/auth.js'; import { allowRoles } from '../../middleware/roles.js'; import { asError,type AuthRequest } from '../../types.js'; import * as service from './service.js';
+export const bookingsRouter=Router(); bookingsRouter.use(requireAuth,allowRoles('customer'));
+bookingsRouter.post('/hold',async(req:AuthRequest,res)=>{try{res.status(201).json(await service.holdSeat(req.user!.id,req.body.showSeatId));}catch(e){const x=asError(e);res.status(x.status).json({error:x.message});}});
+bookingsRouter.delete('/hold/:holdId',async(req:AuthRequest,res)=>{try{await service.releaseHold(String(req.params.holdId),req.user!.id);res.status(204).end();}catch(e){const x=asError(e);res.status(x.status).json({error:x.message});}});
+bookingsRouter.post('/confirm',async(req:AuthRequest,res)=>{try{res.status(201).json(await service.confirmHolds(req.user!.id,req.body.holdIds));}catch(e){const x=asError(e);res.status(x.status).json({error:x.message});}});
+bookingsRouter.get('/me',async(req:AuthRequest,res)=>{try{res.json(await service.myBookings(req.user!.id));}catch(e){const x=asError(e);res.status(x.status).json({error:x.message});}});
+bookingsRouter.get('/holds',async(req:AuthRequest,res)=>{try{res.json(await service.myActiveHolds(req.user!.id));}catch(e){const x=asError(e);res.status(x.status).json({error:x.message});}});
+bookingsRouter.post('/:id/cancel',async(req:AuthRequest,res)=>{try{res.json(await service.cancelBooking(req.user!.id,String(req.params.id)));}catch(e){const x=asError(e);res.status(x.status).json({error:x.message});}});

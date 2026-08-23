@@ -1,0 +1,11 @@
+{
+  "name": "ticket-booking-system",
+  "private": true,
+  "workspaces": ["backend", "frontend"],
+  "scripts": {
+    "dev": "concurrently \"npm run dev --workspace backend\" \"npm run dev --workspace frontend\"",
+    "worker": "npm run worker --workspace backend",
+    "migrate": "npm run migrate --workspace backend"
+  },
+  "devDependencies": { "concurrently": "^9.1.2" }
+}

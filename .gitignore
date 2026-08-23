@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Build artifacts
+dist/
+build/
+.next/
+out/
+*.tsbuildinfo
+
+# Editor / tool specific
+.vscode/
+.idea/
+.claude/
+.vercel/
+
+# Misc
+outputs/
+work/
+*.log
+Ticket_Booking_System*.pdf

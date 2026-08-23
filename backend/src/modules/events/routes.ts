@@ -1,0 +1,7 @@
+import { Router } from 'express'; import { requireAuth } from '../../middleware/auth.js'; import { allowRoles } from '../../middleware/roles.js'; import { asError,type AuthRequest } from '../../types.js'; import * as service from './service.js';
+export const eventsRouter=Router();
+eventsRouter.post('/',requireAuth,allowRoles('organiser'),async(req:AuthRequest,res)=>{try{res.status(201).json(await service.createEvent(req.user!.id,req.body));}catch(e){const x=asError(e);res.status(x.status).json({error:x.message});}});
+eventsRouter.get('/',requireAuth,async(req,res)=>{try{res.json(await service.listEvents(req.query as {type?:string;date?:string;search?:string}));}catch(e){const x=asError(e);res.status(x.status).json({error:x.message});}});
+eventsRouter.get('/:id/summary',requireAuth,allowRoles('organiser'),async(req:AuthRequest,res)=>{try{res.json(await service.summary(String(req.params.id),req.user!.id));}catch(e){const x=asError(e);res.status(x.status).json({error:x.message});}});
+eventsRouter.get('/mine/revenue',requireAuth,allowRoles('organiser'),async(req:AuthRequest,res)=>{try{res.json(await service.organiserRevenue(req.user!.id));}catch(e){const x=asError(e);res.status(x.status).json({error:x.message});}});
+eventsRouter.get('/:id',requireAuth,async(req,res)=>{try{res.json(await service.eventDetail(String(req.params.id)));}catch(e){const x=asError(e);res.status(x.status).json({error:x.message});}});

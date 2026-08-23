@@ -10,7 +10,7 @@
 | Primary DB        | Source of truth for all entities and seat status                                | PostgreSQL |
 | Cache / TTL engine| Seat hold expiry, waitlist offer expiry, distributed locks                      | Redis |
 | Job queue/worker  | Async email + QR generation, hold/offer expiry sweeps                           | BullMQ (Redis-backed) |
-| Email delivery    | QR ticket delivery, waitlist offer notifications                                | SMTP (Nodemailer) or Resend |
+| Email delivery    | QR ticket delivery, waitlist match notifications                                | SMTP via Nodemailer (any SMTP relay — Brevo in the deployed instance) |
 
 ## 2. Request Flow (high level)
 
@@ -23,9 +23,11 @@ API Server (Express) ──────────► Socket.io broadcaster
    ├── Postgres (transactional writes: holds, bookings, waitlist)
    ├── Redis (SET NX EX locks for holds, offer TTL keys)
    └── BullMQ producer → Job Queue → Worker process
-                                          ├── sends QR email
-                                          ├── sweeps expired holds
-                                          └── sweeps expired waitlist offers
+                                          ├── sends QR ticket / waitlist match emails
+                                          ├── matches freed seats against the waitlist
+                                          ├── sweeps expired holds (backup for the Redis
+                                          │   keyspace-notification fast path)
+                                          └── expires waitlist entries for events that started
 ```
 
 Two long-running processes: the **API server** (handles requests) and a **worker** (handles scheduled/async jobs). They share the same Postgres and Redis.
@@ -44,8 +46,12 @@ Two long-running processes: the **API server** (handles requests) and a **worker
 - `events` — organiser CRUD for listings, per-category pricing, materializes the per-show seat map on creation
 - `seats` — read-only seat map queries (status, category, price) for a given show
 - `bookings` — seat hold creation/release, checkout, confirmation, cancellation
-- `waitlist` — join queue, auto-assignment trigger on cancellation, time-limited offer flow
-- `notifications` — QR generation, email dispatch (consumed by worker, not called inline)
-- `jobs` — scheduled sweeps: hold expiry reconciliation, waitlist offer expiry
+- `waitlist` — join queue (multi-seat requests, best-fit FCFS matching), auto-assignment trigger
+  on any seat release, requeue-to-back-of-line on decline/expiry
+- `notifications` — QR generation (emailed as a real attachment, not inlined), email dispatch
+  (consumed by worker, not called inline)
+- `jobs` — the BullMQ processor (booking-ticket emails, waitlist-offer emails, hold release,
+  try-assign-waitlist), plus two scheduled sweeps: hold-expiry reconciliation (backup for the
+  Redis keyspace-notification fast path) and stale-waitlist expiry (for events that started)
 
 Each module: `routes → service → db`. Routes handle validation/auth; services hold business logic and transactions; no ORM — raw SQL via `pg`, so transaction boundaries are explicit (important for the concurrency-critical paths).

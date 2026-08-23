@@ -17,7 +17,7 @@ show_seats ──< seat_holds >── users (customer)
 show_seats ──< booking_seats >── bookings >── users (customer), events
 
 events ──< waitlist_entries >── seat_categories, users (customer)
-waitlist_entries ── show_seats (offered_show_seat_id, nullable)
+waitlist_entries ──< seat_holds (waitlist_entry_id, nullable — a match reuses the hold system)
 ```
 
 ## Tables
@@ -63,6 +63,9 @@ Unique on `(event_id, venue_seat_id)` — a physical seat appears once per show.
 
 ### seat_holds
 Temporary claim on a `show_seat`, source of truth for "who is holding this seat and until when."
+A hold born from a waitlist match (rather than ordinary browsing) is tagged with
+`waitlist_entry_id` and uses `OFFER_TTL_SECONDS` instead of `HOLD_TTL_SECONDS` — otherwise it's
+an identical row, going through the identical expiry/release code path.
 
 | column | type | notes |
 |---|---|---|
@@ -71,6 +74,7 @@ Temporary claim on a `show_seat`, source of truth for "who is holding this seat 
 | customer_id | FK → users | |
 | expires_at | timestamptz | |
 | released | boolean | false while active |
+| waitlist_entry_id | FK → waitlist_entries, nullable | set only if this hold came from a waitlist match |
 | created_at | timestamptz | |
 
 **Partial unique index** on `show_seat_id WHERE released = false` — guarantees at most one active hold per seat at the DB level, independent of the app-level Redis lock. This is the real concurrency guard; Redis is an optimization on top.
@@ -80,11 +84,11 @@ Temporary claim on a `show_seat`, source of truth for "who is holding this seat 
 `booking_seats`: line items — which `show_seat`s and at what price. Unique on `show_seat_id` so a seat can't be double-booked at the row level either.
 
 ### waitlist_entries
-Queue per `(event_id, category_id)`. `queue_position` is a `BIGSERIAL`, giving strict FIFO ordering regardless of `created_at` clock precision. `status` moves: `waiting → offered → converted | expired`. `offered_show_seat_id` + `offer_expires_at` populated when a seat is offered.
+Queue per `(event_id, category_id)`. `seats_requested` (1-10) is how many seats this entry needs — matching is best-fit against however many are currently available, not an exact-count match. `queue_position` is a `BIGSERIAL`, giving strict FIFO ordering regardless of `created_at` clock precision; it's re-stamped with a fresh value whenever an entry is requeued (declined/expired match), sending it to the back of the line rather than dropping it. `status` moves `waiting → offered`, then either `→ converted` (booked), back `→ waiting` (declined/one seat swapped out, requeued), or `→ expired`/`→ cancelled`. There's no `offered_show_seat_id`/`offer_expires_at` on this table — a match is represented purely by `seat_holds` rows pointing back via `waitlist_entry_id` (see above), reusing the ordinary hold/expiry machinery instead of a parallel one.
 
 ## Key constraints that do the real work
 
 1. `uniq_active_hold_per_seat` (partial unique index) — prevents two simultaneous holds on one seat.
 2. `booking_seats.show_seat_id` unique — prevents one seat landing in two bookings.
 3. `show_seats.version` + trigger — supports optimistic-locking reads on the frontend/API if needed (detect stale seat-map data on the client).
-4. `waitlist_entries` unique on `(event_id, category_id, customer_id)` — one active waitlist slot per customer per category, no duplicate joins.
+4. `uniq_active_waitlist_entry` (partial unique index on `(event_id, category_id, customer_id)` `WHERE status IN ('waiting','offered')`) — only one *active* waitlist slot per customer per category at a time; a customer can rejoin after a past entry of theirs cancelled/expired/converted.

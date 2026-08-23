@@ -1,6 +1,9 @@
 -- ============================================================
--- Ticket Booking System - Initial Schema
+-- Ticket Booking System - Consolidated Schema
 -- ============================================================
+-- This is the net effect of every migration in backend/src/db/migrations, applied in order,
+-- kept here as a single-file reference. The migrations directory is the actual source of truth
+-- run by `npm run migrate` — if the two ever disagree, the migrations are right.
 
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 
@@ -24,6 +27,9 @@ CREATE TABLE venues (
   created_by UUID REFERENCES users(id),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Prevent the same venue (name + address) from being created more than once.
+CREATE UNIQUE INDEX uniq_venue_name_address ON venues (lower(name), lower(coalesce(address, '')));
 
 -- Seat categories per venue (Premium, Standard, etc.)
 CREATE TABLE seat_categories (
@@ -58,6 +64,9 @@ CREATE TABLE events (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Prevent the same venue from having two events scheduled at the same date and time.
+ALTER TABLE events ADD CONSTRAINT uniq_venue_show_slot UNIQUE (venue_id, show_date, show_time);
+
 -- Per-category pricing for a specific event/show
 CREATE TABLE event_category_pricing (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -83,16 +92,43 @@ CREATE TABLE show_seats (
 
 CREATE INDEX idx_show_seats_event_status ON show_seats (event_id, status);
 
+-- ---------- WAITLIST ----------
+-- Created here, ahead of seat_holds, because seat_holds.waitlist_entry_id below references it.
+CREATE TYPE waitlist_status AS ENUM ('waiting', 'offered', 'expired', 'converted', 'cancelled');
+
+CREATE TABLE waitlist_entries (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  event_id UUID NOT NULL REFERENCES events(id),
+  category_id UUID NOT NULL REFERENCES seat_categories(id),
+  customer_id UUID NOT NULL REFERENCES users(id),
+  status waitlist_status NOT NULL DEFAULT 'waiting',
+  queue_position BIGSERIAL,          -- monotonic tiebreaker -> FIFO ordering; bumped again on requeue
+  seats_requested INT NOT NULL DEFAULT 1 CHECK (seats_requested BETWEEN 1 AND 10),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Only one *active* (waiting/offered) entry per customer per (event, category) — a customer can
+-- rejoin after a past entry of theirs cancelled/expired/converted, just not while one is live.
+CREATE UNIQUE INDEX uniq_active_waitlist_entry
+  ON waitlist_entries (event_id, category_id, customer_id)
+  WHERE status IN ('waiting', 'offered');
+
+CREATE INDEX idx_waitlist_lookup
+  ON waitlist_entries (event_id, category_id, status, queue_position);
+
 -- ---------- SEAT HOLDS ----------
 -- Source-of-truth record in Postgres; Redis holds a mirrored TTL key `hold:{show_seat_id}`
 -- for fast expiry. A background reconciliation job releases any show_seat whose
 -- corresponding Redis key has expired but whose Postgres row is still 'held'.
+-- A hold born from a waitlist match (rather than ordinary browsing) carries waitlist_entry_id,
+-- reusing this exact same TTL/expiry machinery instead of a separate offer mechanism.
 CREATE TABLE seat_holds (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
   show_seat_id UUID NOT NULL REFERENCES show_seats(id),
   customer_id UUID NOT NULL REFERENCES users(id),
   expires_at TIMESTAMPTZ NOT NULL,
   released BOOLEAN NOT NULL DEFAULT false,
+  waitlist_entry_id UUID REFERENCES waitlist_entries(id),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -100,6 +136,8 @@ CREATE TABLE seat_holds (
 CREATE UNIQUE INDEX uniq_active_hold_per_seat
   ON seat_holds (show_seat_id)
   WHERE released = false;
+
+CREATE INDEX idx_seat_holds_waitlist_entry ON seat_holds (waitlist_entry_id) WHERE waitlist_entry_id IS NOT NULL;
 
 -- ---------- BOOKINGS ----------
 CREATE TYPE booking_status AS ENUM ('confirmed', 'cancelled');
@@ -123,25 +161,6 @@ CREATE TABLE booking_seats (
   price NUMERIC(10, 2) NOT NULL,
   UNIQUE (show_seat_id) -- a show_seat can only ever belong to one active booking; enforced further at app level on cancellation
 );
-
--- ---------- WAITLIST ----------
-CREATE TYPE waitlist_status AS ENUM ('waiting', 'offered', 'expired', 'converted', 'cancelled');
-
-CREATE TABLE waitlist_entries (
-  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-  event_id UUID NOT NULL REFERENCES events(id),
-  category_id UUID NOT NULL REFERENCES seat_categories(id),
-  customer_id UUID NOT NULL REFERENCES users(id),
-  status waitlist_status NOT NULL DEFAULT 'waiting',
-  queue_position BIGSERIAL,          -- monotonic tiebreaker -> FIFO ordering
-  offered_show_seat_id UUID REFERENCES show_seats(id),
-  offer_expires_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  UNIQUE (event_id, category_id, customer_id)
-);
-
-CREATE INDEX idx_waitlist_lookup
-  ON waitlist_entries (event_id, category_id, status, queue_position);
 
 -- ---------- TRIGGER: auto-update show_seats.version on status change ----------
 CREATE OR REPLACE FUNCTION bump_seat_version() RETURNS TRIGGER AS $$

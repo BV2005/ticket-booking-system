@@ -40,29 +40,53 @@ arbiter.
 ## Waitlist Auto-Assignment Flow
 
 Customers join a waitlist per `(event, seat category)`, not per specific seat, since specific
-seats aren't known to be free yet. Entries carry a `queue_position` from a `BIGSERIAL`, giving
-strict FIFO ordering that isn't vulnerable to clock-precision ties.
+seats aren't known to be free yet, and they specify how many seats they need (`seats_requested`,
+1-10) rather than always queuing for exactly one. Joining is allowed at any time a category
+exists — not only once it's fully sold out — since a customer may want more seats together (say,
+a family wanting adjoining seats) than are currently free; a request is only turned away if it
+asks for more seats than the category has in total. Entries carry a `queue_position` from a
+`BIGSERIAL`, giving strict FIFO ordering that isn't vulnerable to clock-precision ties; declining
+or losing a match re-stamps `queue_position` with a fresh value, sending the entry to the *back*
+of the line rather than dropping it.
 
-When a booking is cancelled, the cancellation transaction flips the freed seats back to
-`available` and, after committing, enqueues an assignment job per freed seat. The worker
-processing that job selects the oldest `waiting` entry for the matching event and category using
-`SELECT ... FOR UPDATE SKIP LOCKED`, which prevents two cancellations processed at the same
-moment from both grabbing the same waitlist entry. If a match is found, the seat is moved to
-`held` (reusing the same status the browsing UI already understands), the waitlist entry is
-marked `offered` with an `offer_expires_at`, and an email is sent with a time-limited
-acceptance link. If no one is waiting, the seat simply becomes visible as `available` to normal
-browsing.
+Whenever a category's available-seat pool may have changed — a cancellation, a declined or
+expired match, or a single released hold — an assignment job (`tryAssignWaitlist`) runs a
+best-fit loop against the *currently available* seats in that category: it repeatedly looks up
+the earliest-queued `waiting` entry whose `seats_requested` is less than or equal to however many
+seats are free right now (not only an exact match, so a bigger release than one party needs still
+gets used), reserves that many for them, and keeps going against what's left until either the
+pool is exhausted or the next entry in line wants more than remains. `SELECT ... FOR UPDATE SKIP
+LOCKED` on both the seat rows and the waitlist row prevents two concurrent triggers (e.g. two
+cancellations at once) from double-assigning the same seats or the same entry.
 
-## Time-Limited Offer Handling
+A match does **not** create a separate "offer" record — it's just an ordinary `seat_holds` row
+(or several, for a multi-seat request), each tagged with `waitlist_entry_id` and given
+`OFFER_TTL_SECONDS` instead of the browsing `HOLD_TTL_SECONDS`. That means a match shows up
+exactly like any other held seat, in the customer's "Your reservation" view with a live countdown,
+confirmed through the ordinary `/bookings/confirm` endpoint — no special acceptance endpoint or
+link exists. The entry's `status` moves to `offered` while those holds are live.
 
-An accepted offer runs through the same booking-confirmation transaction as a normal purchase,
-just seeded with the already-held `show_seat_id` — no special-cased booking path is needed. An
-unaccepted offer expires through the identical mechanism used for ordinary seat holds: a Redis
-TTL key mirrors `offer_expires_at`, keyspace notifications and a backup sweep both watch for
-expiry, and on expiry the entry is marked `expired`, the seat reverts to `available`, and the
-exact same assignment job that produced the original offer is re-enqueued for that seat. This
-means the queue drains itself recursively — each decline or timeout automatically triggers an
-offer to the next person in line — without a bespoke retry loop, since expiry and cancellation
-both funnel through the one `tryAssignWaitlist` job.
+## Releasing a Waitlist Match: Per-Seat, Not All-or-Nothing
 
-*(≈640 words)*
+A customer can release any one seat from a multi-seat match independently — to swap it for a
+seat they pick themselves — without losing the rest of the match or their place in line: the
+waitlist entry only moves back to `waiting` (and gets requeued to the end of the FIFO line) once
+the *last* remaining held seat from that match is released. Until then it stays `offered` with
+whatever seats are still held. (The one exception is once the show has already started, when a
+still-outstanding entry is simply expired outright — see below — since there's no future match
+worth requeuing for.)
+
+Whichever seat was just released still funnels through the same `tryAssignWaitlist` job — so it
+can be picked up by someone else in the queue — but that one triggering release excludes its own
+just-requeued entry from the immediate re-match, so a customer who releases a seat isn't
+instantly handed the very same seat back before they get a chance to pick something else. That
+exclusion only applies to this one triggering release; the entry is fully eligible for any future
+match after that.
+
+Both a genuine decline/timeout and this per-seat release path go through the same `releaseHold`
+function — the difference is purely how many holds are released, not a separate code path — so
+expiry (Redis keyspace notification + a 30s backup sweep, same mechanism as ordinary holds),
+manual "leave waitlist," and manual per-seat swaps all converge on identical, well-tested
+requeue logic. The one case that behaves differently is an event that has already started: a
+still-`offered` entry there is expired outright (not requeued), since there is no future match
+worth waiting for.

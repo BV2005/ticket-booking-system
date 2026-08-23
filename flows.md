@@ -53,44 +53,70 @@ Redis TTL expiry is passive — nothing "happens" in Postgres automatically when
 
 ## 4. Waitlist Auto-Assignment Flow
 
-**Join:** customer calls `POST /waitlist` for an event+category when no seats are available. Row inserted with `status = 'waiting'`, `queue_position` auto-increments (FIFO).
+**Join:** customer calls `POST /waitlist { eventId, categoryId, seatsRequested }` (1-10, default
+1). Allowed any time the category exists — not only once it's fully sold out, since a customer
+may want more seats together than are currently free — rejected only if `seatsRequested` exceeds
+the category's total seat count or the event has already started. Row inserted with
+`status = 'waiting'`, `queue_position` auto-increments (FIFO); a `try-assign-waitlist` job is
+also enqueued immediately in case enough seats are already free to match right away.
 
-**Trigger — on booking cancellation:**
+**Trigger — whenever a category's available-seat pool may have changed** (a booking
+cancellation, a declined/expired match, or any single released hold):
 ```
-1. Booking cancellation flips show_seats.status → 'available' for the freed seats
-   (inside the same transaction as booking_seats/bookings status update)
-2. AFTER the cancellation transaction commits, enqueue a job per freed seat:
-   "tryAssignWaitlist(showSeatId, categoryId, eventId)"
-3. Worker picks up job:
-     a. SELECT next waitlist_entries WHERE event_id=?, category_id=?, status='waiting'
-        ORDER BY queue_position ASC LIMIT 1 FOR UPDATE SKIP LOCKED
-     b. if none → seat just stays 'available' for normal browsing
-     c. if found → transaction:
-          - UPDATE show_seats SET status = 'held' WHERE id = showSeatId AND status = 'available'
-          - UPDATE waitlist_entries SET status='offered', offered_show_seat_id=showSeatId,
-                offer_expires_at = now() + OFFER_TTL
-          - set Redis key offer:{waitlistEntryId} with EX OFFER_TTL (mirrors expiry, same
-            pattern as seat holds)
-     d. send email: time-limited link  /waitlist/offer/:waitlistEntryId/accept
-```
-
-`FOR UPDATE SKIP LOCKED` avoids two concurrent sweep jobs (e.g. two cancellations at once) both grabbing the same waitlist entry.
-
-**Customer accepts within TTL:**
-```
-POST /waitlist/offer/:id/accept
-  → validate status == 'offered' and offer_expires_at > now()
-  → run normal booking-confirmation transaction using offered_show_seat_id
-  → waitlist_entries.status = 'converted'
+1. The triggering action commits (seats flip to 'available' in the same transaction).
+2. Enqueue a "try-assign-waitlist" job for that (eventId, categoryId) — one job covers the
+   whole category, not one job per seat, since a single trigger can free several seats at once.
+3. Worker runs a best-fit loop, repeating until it stops matching:
+     a. SELECT up to 10 available show_seats for this event+category FOR UPDATE SKIP LOCKED
+     b. if none available → stop
+     c. SELECT the earliest-queued 'waiting' entry whose seats_requested <= how many are
+        available right now (best fit, not an exact-count match) FOR UPDATE SKIP LOCKED
+     d. if none fits → stop (e.g. the next entry in line wants more than is currently free)
+     e. if found → transaction:
+          - UPDATE waitlist_entries SET status='offered' WHERE id=? AND status='waiting'
+          - UPDATE show_seats SET status='held' for exactly seats_requested of the available seats
+          - INSERT INTO seat_holds (..., waitlist_entry_id) for each of those seats,
+            expires_at = now() + OFFER_TTL   -- ordinary seat_holds rows, not a separate table
+     f. mirror each seat's hold in Redis (SET hold:{showSeatId} ... EX OFFER_TTL), broadcast
+        seat:update + waitlist:update, enqueue a "send-waitlist-offer" email job
+     g. loop back to (a) — more seats may still be free for the next entry in line
 ```
 
-**Offer expires unaccepted:**
+`FOR UPDATE SKIP LOCKED` on both the seat rows and the waitlist row prevents two concurrent
+triggers (e.g. two cancellations landing at once) from double-assigning the same seats or the
+same entry.
+
+**A match is just a hold — confirming it is the ordinary flow:**
 ```
-Same expiry-sweep pattern as seat holds:
-  → waitlist_entries.status = 'expired'
-  → show_seats.status back to 'available'
-  → immediately re-run tryAssignWaitlist for the same seat/category
-    (offers to the next person in line)
+POST /bookings/confirm { holdIds }
+  → same transaction as any purchase; these holds happen to carry waitlist_entry_id
+  → waitlist_entries.status = 'converted' for any entries whose holds are all in this booking
+```
+There is no separate "offer" record or accept endpoint — the match *is* a `seat_holds` row, so
+it shows up in "Your reservation" with a live countdown like anything else, and is confirmed the
+same way.
+
+**Declining, or one seat of a multi-seat match lapsing/being released:**
+```
+DELETE /bookings/hold/:holdId  (explicit decline / manual swap)
+  OR the hold's TTL expires (same Redis-notification + 30s-sweep mechanism as ordinary holds)
+  → that one seat_hold is released, show_seats reverts to 'available'
+  → check: does this waitlist entry still have any other released=false holds?
+      - yes → entry stays 'offered' as-is; nothing else happens. This is what lets a customer
+        swap out one seat of a multi-seat match for one they pick themselves, without losing
+        the rest of the match or their place in line.
+      - no (this was the last seat from the match) → waitlist_entries.status='waiting' again,
+        queue_position re-stamped with a fresh value (sent to the BACK of the FIFO line, not
+        dropped) — except once the event has already started, when it's marked 'expired'
+        outright instead, since there's no future match worth requeuing for.
+  → re-run try-assign-waitlist for that (eventId, categoryId), excluding the just-requeued
+    entry from this one triggering run — so a customer who releases a seat isn't immediately
+    handed the very same seat back before they get a chance to pick something else. The
+    exclusion only applies to this one triggering release; the entry is fully eligible for any
+    later match.
 ```
 
-This chains naturally — every expiry or decline just re-triggers the same assignment job, so the queue drains itself without a separate "retry" mechanism.
+This all funnels through one `releaseHold` function and one `tryAssignWaitlist` job regardless
+of *why* a seat came free — ordinary hold expiry, booking cancellation, a declined match, or a
+manual per-seat swap all converge on the same code path, so the queue drains itself without a
+bespoke retry mechanism.

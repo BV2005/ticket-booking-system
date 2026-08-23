@@ -6,7 +6,7 @@ For the reasoning behind the concurrency, TTL, and waitlist design — not just 
 
 ## Live demo
 
-**https://frontend-nine-drab-85.vercel.app**
+**https://frontend-one-pied-60.vercel.app**
 
 Register as a `customer` or `organiser` to try it out (admin accounts are created via a CLI
 script, not self-registration — see [Setup](#setup)). The backend runs on an Oracle Cloud VM at

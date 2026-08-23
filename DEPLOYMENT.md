@@ -82,6 +82,16 @@ runs pending migrations, and restarts both systemd services. Two repository secr
 Project → Settings → Git, or `vercel git connect` from `frontend/`) so every push to `main`
 triggers a Vercel build automatically — no GitHub Actions step needed for this half.
 
+**Root Directory must be set to `frontend`** (Project → Settings → General → Root Directory).
+This repo is a pnpm workspace (`pnpm-workspace.yaml` at the repo root), so once a Vercel project
+is Git-connected, Vercel installs from the true repo root regardless of this setting — but it
+still needs Root Directory set correctly to know where to actually *run the build command*
+(`frontend/`, not the repo root). Deploying via `vercel --prod` run from inside `frontend/`
+works fine without this setting because the CLI just deploys whatever directory you're in; it's
+specifically the Git-integration path that needs it. Symptom if it's missing: every Git-triggered
+build fails with `vite: command not found`, while manual CLI deploys keep working — which is
+exactly what happened the first time this was wired up here.
+
 Set these as **Vercel Environment Variables** (Project Settings → Environment Variables) for the
 Production environment:
 - `VITE_API_URL` = `https://<your-vm-hostname>/api`

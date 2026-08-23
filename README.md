@@ -4,6 +4,15 @@ This repository implements the supplied ticket-booking architecture: Express/Typ
 
 For the reasoning behind the concurrency, TTL, and waitlist design — not just what the code does but why — see [`system-design-writeup.md`](system-design-writeup.md).
 
+## Live demo
+
+**https://frontend-nine-drab-85.vercel.app**
+
+Register as a `customer` or `organiser` to try it out (admin accounts are created via a CLI
+script, not self-registration — see [Setup](#setup)). The backend runs on an Oracle Cloud VM at
+`https://140-245-241-128.nip.io`; see [`DEPLOYMENT.md`](DEPLOYMENT.md) for how it's deployed and
+kept in sync with `main`.
+
 ## Features
 
 - **Event browsing & booking** — customers browse movies/concerts, view a live per-show seat map (color-coded by availability), and hold one or more seats before checking out.
